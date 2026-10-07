@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.15
+
+- Włączono kanał socket modułu, dzięki czemu kliknięcie `Begin curse attack` przez właściciela ofiary dociera do głównego MG i uruchamia atak.
+- `Roll saving throw` wykonuje teraz rzut na kliencie gracza kontrolującego ofiarę, więc okno rzutu otwiera się graczowi, a nie MG.
+- Wynik rzutu gracza jest przekazywany głównemu MG, który nadal bezpiecznie aktualizuje kartę ataku, historię klątwy i efekt utraty cechy.
+- MG zachowuje możliwość uruchomienia obu przycisków oraz wykonania rzutu obronnego awaryjnie.
+
 ## 0.3.14
 
 - Skrót klątwy jest widoczny graczowi tylko wtedy, gdy kontroluje postać aktualnie oznaczoną jako ofiara klątwy.

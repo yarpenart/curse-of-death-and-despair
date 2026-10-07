@@ -1041,6 +1041,62 @@ async function evaluateLossFormula(formula, actor, criticalBonus = false) {
   }
 }
 
+async function resolveSaveResult(message, data, result) {
+  const actor = game.actors.get(data.actorId);
+  if (!actor) throw new Error(`Actor ${data.actorId} no longer exists.`);
+
+  const saveTotal = Number(result.saveTotal);
+  if (!Number.isFinite(saveTotal)) {
+    throw new Error("The saving throw result is not a finite number.");
+  }
+
+  const naturalValue = Number(result.naturalRoll);
+  const naturalRoll = Number.isInteger(naturalValue)
+    && naturalValue >= 1
+    && naturalValue <= 20
+    ? naturalValue
+    : null;
+  const usedCriticalAdvantage = Boolean(result.usedCriticalAdvantage);
+  const advantageEffect = usedCriticalAdvantage
+    ? getNextSaveAdvantageEffect(actor)
+    : null;
+  if (advantageEffect) await advantageEffect.delete();
+
+  const success = saveTotal >= data.dc;
+  const criticalLossBonus = !success && naturalRoll === 1;
+  const nextSaveAdvantageGranted = naturalRoll === 20;
+
+  if (nextSaveAdvantageGranted) await grantNextSaveAdvantage(actor);
+
+  Object.assign(data, {
+    state: "resolved",
+    success,
+    saveTotal,
+    naturalRoll,
+    usedCriticalAdvantage,
+    criticalLossBonus,
+    nextSaveAdvantageGranted
+  });
+
+  if (!success) {
+    const lossRolled = await evaluateLossFormula(
+      data.lossFormula,
+      actor,
+      criticalLossBonus
+    );
+    const drain = await applyAbilityDrain(actor, data.ability, lossRolled);
+    Object.assign(data, {
+      lossRolled,
+      lossApplied: drain.appliedLoss,
+      remainingScore: drain.remainingScore,
+      deathThresholdReached: drain.deathThresholdReached
+    });
+  }
+
+  await recordSaveResolution(data);
+  await updateAttackMessage(message, data);
+}
+
 async function handleSaveRequest(message, data) {
   const actor = game.actors.get(data.actorId);
   if (!actor) throw new Error(`Actor ${data.actorId} no longer exists.`);
@@ -1065,48 +1121,42 @@ async function handleSaveRequest(message, data) {
       return;
     }
 
-    if (advantageEffect) await advantageEffect.delete();
-
-    const saveTotal = Number(roll.total);
-    const naturalRoll = getNaturalD20(roll);
-    const success = saveTotal >= data.dc;
-    const criticalLossBonus = !success && naturalRoll === 1;
-    const nextSaveAdvantageGranted = naturalRoll === 20;
-
-    if (nextSaveAdvantageGranted) await grantNextSaveAdvantage(actor);
-
-    Object.assign(data, {
-      state: "resolved",
-      success,
-      saveTotal,
-      naturalRoll,
-      usedCriticalAdvantage: Boolean(advantageEffect),
-      criticalLossBonus,
-      nextSaveAdvantageGranted
+    await resolveSaveResult(message, data, {
+      saveTotal: Number(roll.total),
+      naturalRoll: getNaturalD20(roll),
+      usedCriticalAdvantage: Boolean(advantageEffect)
     });
-
-    if (!success) {
-      const lossRolled = await evaluateLossFormula(
-        data.lossFormula,
-        actor,
-        criticalLossBonus
-      );
-      const drain = await applyAbilityDrain(actor, data.ability, lossRolled);
-      Object.assign(data, {
-        lossRolled,
-        lossApplied: drain.appliedLoss,
-        remainingScore: drain.remainingScore,
-        deathThresholdReached: drain.deathThresholdReached
-      });
-    }
-
-    await recordSaveResolution(data);
-    await updateAttackMessage(message, data);
   } catch (error) {
     data.state = "ready";
     await updateAttackMessage(message, data);
     throw error;
   }
+}
+
+async function handlePlayerSaveRequest(message, data) {
+  const actor = game.actors.get(data.actorId);
+  if (!actor || !canControlActor(actor)) return false;
+
+  const advantageEffect = getNextSaveAdvantageEffect(actor);
+  const roll = await rollSavingThrow(
+    actor,
+    data.ability,
+    data.dc,
+    data.paladinNear ? data.auraBonus : 0,
+    Boolean(advantageEffect)
+  );
+
+  if (!roll || !Number.isFinite(Number(roll.total))) {
+    ui.notifications.warn(localize("Notifications.SaveCancelled"));
+    return false;
+  }
+
+  requestAction("saveResult", message.id, {
+    saveTotal: Number(roll.total),
+    naturalRoll: getNaturalD20(roll),
+    usedCriticalAdvantage: Boolean(advantageEffect)
+  });
+  return true;
 }
 
 async function handleActionRequest(payload) {
@@ -1141,11 +1191,22 @@ async function handleActionRequest(payload) {
     await handleStartRequest(message, data);
   } else if (payload.action === "save" && data.state === "ready") {
     await handleSaveRequest(message, data);
+  } else if (payload.action === "saveResult" && data.state === "ready") {
+    data.state = "saving";
+    await updateAttackMessage(message, data);
+    try {
+      await resolveSaveResult(message, data, payload);
+    } catch (error) {
+      data.state = "ready";
+      await updateAttackMessage(message, data);
+      throw error;
+    }
   }
 }
 
-function requestAction(action, messageId = null) {
+function requestAction(action, messageId = null, details = {}) {
   const payload = {
+    ...details,
     action,
     messageId,
     requesterId: game.user.id
@@ -2374,11 +2435,26 @@ function activateChatCardListeners(message, html) {
       continue;
     }
 
-    button.addEventListener("click", () => {
+    button.addEventListener("click", async () => {
       const action = button.dataset.coddAction;
       button.disabled = true;
       button.classList.add("codd-action--working");
-      requestAction(action, message.id);
+      try {
+        if (action === "save" && !game.user.isGM) {
+          const submitted = await handlePlayerSaveRequest(message, data);
+          if (!submitted) {
+            button.disabled = false;
+            button.classList.remove("codd-action--working");
+          }
+          return;
+        }
+        requestAction(action, message.id);
+      } catch (error) {
+        button.disabled = false;
+        button.classList.remove("codd-action--working");
+        console.error(`${MODULE_ID} | Player chat action "${action}" failed.`, error);
+        ui.notifications.error(localize("Notifications.ActionError"));
+      }
     });
   }
 }
